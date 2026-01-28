@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>Subject-01 vs Subject-02 – Prototype</title>
+<style>
+  body { margin:0; overflow:hidden; background:#000; }
+  canvas { display:block; }
+  #info {
+    position:fixed;
+    top:10px; left:10px;
+    color:#fff;
+    font-family:system-ui, sans-serif;
+    font-size:13px;
+    background:rgba(0,0,0,0.6);
+    padding:8px 10px;
+    border-radius:4px;
+    line-height:1.4;
+    z-index:10;
+  }
+</style>
+</head>
+<body>
+<div id="info">
+  클릭해서 조작 시작<br/>
+  WASD: 이동 / 마우스: 시점 / Space: 점프<br/>
+  좌클릭: 괴수 펀치 / 우클릭: 잡기/던지기<br/>
+  H + G: 숨겨진 기술 <b>Poison Evaporation</b><br/>
+  흐름: 보스에게 다가가면 → 인간으로 변함 → 다시 괴수로 각성 → 보스전 시작
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.152.2/examples/js/controls/PointerLockControls.js"></script>
+
+<script>
+let scene, camera, renderer, controls;
+let keys = {};
+let moveSpeed = 18;
+let velocity = new THREE.Vector3();
+let playerYVelocity = 0;
+const gravity = -40;
+let canJump = false;
+
+let form = "monster"; // "human" | "monster"
+let cutsceneState = "none"; // "toHuman" | "toMonster" | "preAttackSlowmo"
+let cutsceneTimer = 0;
+
+let enemies = [];
+let boss = null;
+let poisonEffects = [];
+let punchCooldown = 0;
+
+let grabbed = null;
+let hgPressed = { h:false, g:false };
+
+init();
+animate();
+
+function init() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x050509);
+
+  camera = new THREE.PerspectiveCamera(90, window.innerWidth/window.innerHeight, 0.1, 2000);
+  camera.position.set(0, 3, 35);
+
+  renderer = new THREE.WebGLRenderer({ antialias:true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  controls = new THREE.PointerLockControls(camera, document.body);
+  document.body.addEventListener('click', () => controls.lock());
+
+  const hemi = new THREE.HemisphereLight(0x555577, 0x111111, 0.7);
+  scene.add(hemi);
+
+  const dir = new THREE.DirectionalLight(0xfff0e0, 1.2);
+  dir.position.set(40, 60, 20);
+  scene.add(dir);
+
+  const groundGeo = new THREE.CircleGeometry(80, 64);
+  const groundMat = new THREE.MeshStandardMaterial({ color:0x222222, roughness:0.9 });
+  const ground = new THREE.Mesh(groundGeo, groundMat);
+  ground.rotation.x = -Math.PI/2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  createPillar(20, 0, 20);
+  createPillar(-20, 0, 20);
+  createPillar(20, 0, -20);
+  createPillar(-20, 0, -20);
+
+  createWall(0, 0, 50, 60, 10, 0);
+  createWall(0, 0, -50, 60, 10, 0);
+  createWall(50, 0, 0, 60, 10, Math.PI/2);
+  createWall(-50, 0, 0, 60, 10, Math.PI/2);
+
+  // 보스(Subject-02)
+  boss = createBoss(0, 0, -10, 600);
+
+  // 잡몹 몇 마리
+  enemies.push(createEnemy(10, 0, -5, 150, 0x2288aa));
+  enemies.push(createEnemy(-12, 0, -8, 150, 0x2288aa));
+  enemies.push(createEnemy(5, 0, -18, 150, 0x2288aa));
+
+  window.addEventListener('resize', onWindowResize);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('mousedown', onMouseDown);
+
+  setMonsterFormInstant();
+}
+
+function createPillar(x, y, z) {
+  const geo = new THREE.CylinderGeometry(1.5, 1.5, 15, 12);
+  const mat = new THREE.MeshStandardMaterial({ color:0x333333, roughness:0.8 });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, 7.5, z);
+  scene.add(m);
+}
+
+function createWall(x, y, z, w, h, rotY) {
+  const geo = new THREE.BoxGeometry(w, h, 2);
+  const mat = new THREE.MeshStandardMaterial({ color:0x2a2a2a, roughness:0.9 });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, h/2, z);
+  m.rotation.y = rotY;
+  scene.add(m);
+}
+
+function createEnemy(x, y, z, hp, color) {
+  const group = new THREE.Group();
+
+  const bodyGeo = new THREE.BoxGeometry(3, 4, 2);
+  const bodyMat = new THREE.MeshStandardMaterial({ color:color, roughness:0.6 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  body.position.set(0, 4, 0);
+  group.add(body);
+
+  const headGeo = new THREE.BoxGeometry(1.5, 1.5, 1.5);
+  const headMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.5 });
+  const head = new THREE.Mesh(headGeo, headMat);
+  head.position.set(0, 6, 0);
+  group.add(head);
+
+  group.position.set(x, y, z);
+  scene.add(group);
+
+  return {
+    mesh: group,
+    hp: hp,
+    maxHp: hp,
+    isDead: false,
+    isBoss: false,
+    cooldowns: { melee:0, charge:0, leap:0, smash:0, grab:0 },
+    enraged: false
+  };
+}
+
+function createBoss(x, y, z, hp) {
+  const boss = createEnemy(x, y, z, hp, 0xaa2222);
+  boss.isBoss = true;
+  return boss;
+}
+
+// 폼 전환 (즉시)
+function setHumanFormInstant() {
+  form = "human";
+  camera.fov = 75;
+  camera.position.y = 1.75;
+  camera.updateProjectionMatrix();
+}
+
+function setMonsterFormInstant() {
+  form = "monster";
+  camera.fov = 90;
+  camera.position.y = 2.4;
+  camera.updateProjectionMatrix();
+}
+
+function startTransformToHuman() {
+  cutsceneState = "toHuman";
+  cutsceneTimer = 0;
+}
+
+function startTransformToMonster() {
+  cutsceneState = "toMonster";
+  cutsceneTimer = 0;
+}
+
+function startPreAttackSlowmo() {
+  cutsceneState = "preAttackSlowmo";
+  cutsceneTimer = 0;
+}
+
+function onKeyDown(e) {
+  keys[e.code] = true;
+
+  if (e.code === 'Space' && canJump && cutsceneState === "none") {
+    playerYVelocity = 18;
+    canJump = false;
+  }
+
+  if (e.code === 'KeyH') hgPressed.h = true;
+  if (e.code === 'KeyG') hgPressed.g = true;
+
+  if (hgPressed.h && hgPressed.g && cutsceneState === "none" && form === "monster") {
+    triggerPoisonEvaporation();
+  }
+}
+
+function onKeyUp(e) {
+  keys[e.code] = false;
+  if (e.code === 'KeyH') hgPressed.h = false;
+  if (e.code === 'KeyG') hgPressed.g = false;
+}
+
+function onMouseDown(e) {
+  if (cutsceneState !== "none") return;
+  if (form !== "monster") return;
+
+  if (e.button === 0) {
+    punch();
+  } else if (e.button === 2) {
+    if (grabbed) {
+      throwGrabbed();
+    } else {
+      tryGrab();
+    }
+  }
+}
+
+function punch() {
+  if (punchCooldown > 0) return;
+  punchCooldown = 0.3;
+
+  const origin = camera.position.clone();
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  dir.y = 0;
+  dir.normalize();
+
+  const punchRange = 4;
+  const punchRadius = 2;
+
+  [boss, ...enemies].forEach(enemy => {
+    if (!enemy || enemy.isDead) return;
+    const toEnemy = enemy.mesh.position.clone().sub(origin);
+    const proj = toEnemy.dot(dir);
+    if (proj > 0 && proj < punchRange) {
+      const closestPoint = origin.clone().add(dir.clone().multiplyScalar(proj));
+      const dist = enemy.mesh.position.distanceTo(closestPoint);
+      if (dist < punchRadius) {
+        enemy.hp -= 40;
+        enemy.mesh.position.add(dir.clone().multiplyScalar(1.5));
+        enemy.mesh.position.y += 0.5;
+        flashEnemy(enemy);
+        if (enemy.hp <= 0) killEnemy(enemy);
+      }
+    }
+  });
+}
+
+function tryGrab() {
+  const origin = camera.position.clone();
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  dir.y = 0;
+  dir.normalize();
+
+  const range = 4;
+  const radius = 2;
+  let best = null;
+  let bestProj = Infinity;
+
+  [boss, ...enemies].forEach(enemy => {
+    if (!enemy || enemy.isDead) return;
+    const toEnemy = enemy.mesh.position.clone().sub(origin);
+    const proj = toEnemy.dot(dir);
+    if (proj > 0 && proj < range) {
+      const closestPoint = origin.clone().add(dir.clone().multiplyScalar(proj));
+      const dist = enemy.mesh.position.distanceTo(closestPoint);
+      if (dist < radius && proj < bestProj) {
+        bestProj = proj;
+        best = enemy;
+      }
+    }
+  });
+
+  if (best) {
+    grabbed = best;
+  }
+}
+
+function throwGrabbed() {
+  if (!grabbed) return;
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  dir.normalize();
+  grabbed.mesh.position.add(dir.clone().multiplyScalar(8));
+  grabbed.mesh.position.y += 2;
+  grabbed = null;
+}
+
+function flashEnemy(enemy) {
+  enemy.mesh.traverse(obj => {
+    if (obj.isMesh) {
+      obj.material.emissive = new THREE.Color(0xff4444);
+      setTimeout(() => {
+        obj.material.emissive = new THREE.Color(0x000000);
+      }, 80);
+    }
+  });
+}
+
+function killEnemy(enemy) {
+  enemy.isDead = true;
+  enemy.mesh.traverse(obj => {
+    if (obj.isMesh) {
+      obj.material.color.set(0x222222);
+    }
+  });
+}
+
+// Poison Evaporation
+function triggerPoisonEvaporation() {
+  if (poisonEffects.some(p => !p.finished)) return;
+
+  const origin = camera.position.clone();
+  const radius = 18;
+  const duration = 5;
+  const dps = 20;
+
+  const geo = new THREE.SphereGeometry(radius, 32, 32);
+  const mat = new THREE.MeshBasicMaterial({ color:0x55ff88, transparent:true, opacity:0.18 });
+  const sphere = new THREE.Mesh(geo, mat);
+  sphere.position.copy(origin);
+  scene.add(sphere);
+
+  poisonEffects.push({
+    mesh: sphere,
+    center: origin.clone(),
+    radius,
+    duration,
+    elapsed: 0,
+    dps,
+    finished: false
+  });
+}
+
+function updatePoisonEffects(delta) {
+  poisonEffects.forEach(effect => {
+    if (effect.finished) return;
+    effect.elapsed += delta;
+    const t = effect.elapsed / effect.duration;
+    effect.mesh.material.opacity = 0.18 * (1 - t);
+
+    [boss, ...enemies].forEach(enemy => {
+      if (!enemy || enemy.isDead) return;
+      const dist = enemy.mesh.position.distanceTo(effect.center);
+      if (dist < effect.radius) {
+        enemy.hp -= effect.dps * delta;
+        if (enemy.hp <= 0 && !enemy.isDead) {
+          killEnemy(enemy);
+        }
+      }
+    });
+
+    if (effect.elapsed >= effect.duration) {
+      effect.finished = true;
+      scene.remove(effect.mesh);
+    }
+  });
+}
+
+// 보스 AI (간단 버전)
+function updateBossAI(delta) {
+  if (!boss || boss.isDead) return;
+  const playerPos = camera.position.clone();
+  const bossPos = boss.mesh.position.clone();
+  const toPlayer = playerPos.clone().sub(bossPos);
+  const dist = toPlayer.length();
+
+  // 컷씬 트리거: 보스 근처 접근 → 인간 변신
+  if (cutsceneState === "none" && form === "monster" && dist < 18) {
+    startTransformToHuman();
+  }
+
+  // 인간 상태에서 보스가 돌진 준비 → 슬로우모션 → 괴수 각성
+  if (cutsceneState === "none" && form === "human" && dist < 12) {
+    startPreAttackSlowmo();
+  }
+
+  if (cutsceneState !== "none") return;
+
+  toPlayer.normalize();
+
+  // 간단 이동
+  boss.mesh.position.add(toPlayer.clone().multiplyScalar(delta * 6));
+
+  // 간단 공격: 가까우면 펀치
+  if (dist < 4) {
+    // 여기선 단순히 플레이어를 밀어내는 정도로
+    const push = toPlayer.clone().multiplyScalar(-1.5);
+    camera.position.add(push);
+  }
+}
+
+// 컷씬 업데이트
+function updateCutscene(delta) {
+  if (cutsceneState === "none") return;
+
+  cutsceneTimer += delta;
+
+  if (cutsceneState === "toHuman") {
+    // 괴수 → 인간
+    const t = Math.min(cutsceneTimer / 1.5, 1);
+    camera.fov = THREE.MathUtils.lerp(90, 75, t);
+    camera.position.y = THREE.MathUtils.lerp(2.4, 1.75, t);
+    camera.updateProjectionMatrix();
+
+    if (t >= 1) {
+      form = "human";
+      cutsceneState = "none";
+    }
+  } else if (cutsceneState === "preAttackSlowmo") {
+    // 슬로우 모션 연출 후 괴수 각성
+    if (cutsceneTimer > 1.0) {
+      startTransformToMonster();
+    }
+  } else if (cutsceneState === "toMonster") {
+    // 인간 → 괴수
+    const t = Math.min(cutsceneTimer / 1.2, 1);
+    camera.fov = THREE.MathUtils.lerp(75, 110, t);
+    camera.position.y = THREE.MathUtils.lerp(1.75, 2.4, t);
+    camera.updateProjectionMatrix();
+
+    if (t >= 1) {
+      form = "monster";
+      cutsceneState = "none";
+    }
+  }
+}
+
+function onWindowResize() {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = 0.016;
+
+  if (controls.isLocked && cutsceneState === "none") {
+    updatePlayer(delta);
+  }
+
+  if (punchCooldown > 0) punchCooldown -= delta;
+
+  updatePoisonEffects(delta);
+  updateBossAI(delta);
+  updateCutscene(delta);
+
+  renderer.render(scene, camera);
+}
+
+function updatePlayer(delta) {
+  velocity.set(0, 0, 0);
+
+  if (keys['KeyW']) velocity.z -= 1;
+  if (keys['KeyS']) velocity.z += 1;
+  if (keys['KeyA']) velocity.x -= 1;
+  if (keys['KeyD']) velocity.x += 1;
+
+  if (velocity.lengthSq() > 0) {
+    velocity.normalize().multiplyScalar(moveSpeed * delta);
+  }
+
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  dir.y = 0;
+  dir.normalize();
+
+  const right = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0,1,0)).normalize();
+
+  const move = new THREE.Vector3();
+  move.addScaledVector(dir, velocity.z);
+  move.addScaledVector(right, velocity.x);
+
+  camera.position.add(move);
+
+  playerYVelocity += gravity * delta;
+  camera.position.y += playerYVelocity * delta;
+
+  if (camera.position.y < 3) {
+    camera.position.y = 3;
+    playerYVelocity = 0;
+    canJump = true;
+  }
+}
+</script>
+</body>
+</html>
